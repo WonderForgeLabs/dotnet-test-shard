@@ -78,7 +78,7 @@ jobs:
       - id: head
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - id: review
-        uses: WonderForgeLabs/ci-kit/claude-review@1938d92f5d2872712133edade2b78a1fbf3ff6ff # v2.3.0
+        uses: WonderForgeLabs/ci-kit/claude-review@6e24f91d7f575ec1c0d5631b68bc82a377cd58fe # v2.7.0
         with:
           claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           pr-number: ${{ env.PR }}
@@ -139,7 +139,7 @@ jobs:
             skip="Dependabot's updates are checked by CI, not reviewed."
           fi
           { echo "sha=$sha"; echo "skip=$skip"; } >> "$GITHUB_OUTPUT"
-      - uses: WonderForgeLabs/ci-kit/claude-review-gate@1938d92f5d2872712133edade2b78a1fbf3ff6ff # v2.3.0
+      - uses: WonderForgeLabs/ci-kit/claude-review-gate@6e24f91d7f575ec1c0d5631b68bc82a377cd58fe # v2.7.0
         with:
           result: ${{ needs.review.outputs.result }}
           pr-number: ${{ env.PR }}
