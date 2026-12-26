@@ -13,6 +13,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
     # claude-code-action refuses to run an edited copy of the workflow that it is in. So
     # after an edit of this file, start this workflow by hand, from the default branch.
+    # This line stays for good: a pull request that removes it is itself such an edit.
     paths-ignore: [.github/workflows/claude-review.yml]
   workflow_dispatch:
     inputs:
@@ -64,6 +65,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      # Claude's GitHub App, which posts the review, signs in with it.
       id-token: write
       actions: read
       statuses: write
@@ -71,7 +73,7 @@ jobs:
       head-sha: ${{ steps.head.outputs.sha }}
       result: ${{ steps.review.outputs.result }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/pull/${{ env.PR }}/head
           fetch-depth: 0
