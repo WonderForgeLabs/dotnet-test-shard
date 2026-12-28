@@ -157,8 +157,8 @@ describe('escapeFilterValue', () => {
     expect(escapeFilterValue('a=b')).toBe('a\\=b');
   });
 
-  it('escapes less than and greater than', () => {
-    expect(escapeFilterValue('a<b>c')).toBe('a\\<b\\>c');
+  it('leaves less than and greater than alone, because VSTest rejects those escapes', () => {
+    expect(escapeFilterValue('a<b>c')).toBe('a<b>c');
   });
 
   it('escapes backslash', () => {
@@ -171,7 +171,7 @@ describe('escapeFilterValue', () => {
 
   it('escapes all special characters together', () => {
     expect(escapeFilterValue('(a|b)&c~d!e=f<g>h\\i')).toBe(
-      '\\(a\\|b\\)\\&c\\~d\\!e\\=f\\<g\\>h\\\\i'
+      '\\(a\\|b\\)\\&c\\~d\\!e\\=f<g>h\\\\i'
     );
   });
 });

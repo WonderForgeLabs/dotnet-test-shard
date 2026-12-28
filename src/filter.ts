@@ -1,14 +1,14 @@
 /**
  * Escape special characters in a test name for use in VSTest filter expressions
  *
- * VSTest filter syntax uses these special characters: ( ) | & ~ ! = < >
- * Backslashes are also escaped since they're the escape character.
+ * VSTest accepts a backslash only before these characters: \ ( ) & | = ! ~
+ * It rejects the whole filter on any other escape, so < and > stay as they are.
  *
  * @param value - The test name to escape
  * @returns The escaped test name safe for use in filter expressions
  */
 export function escapeFilterValue(value: string): string {
-  return value.replace(/[()&|~!=<>\\]/g, '\\$&');
+  return value.replace(/[()&|~!=\\]/g, '\\$&');
 }
 
 /**
