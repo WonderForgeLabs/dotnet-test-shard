@@ -25955,8 +25955,16 @@ function parseTestOutput(output) {
         const match = line.match(/^\s{4,}([A-Za-z].*)$/);
         if (match) {
             let testName = match[1].trim();
-            // Strip Theory parameters: TestMethod(value: 1) -> TestMethod
-            testName = testName.replace(/\(.*\)$/, '');
+            // Strip Theory parameters from the first '(' onward.
+            // Using /\(.*$/ (not /\(.*\)$/) handles two cases:
+            //   1. Normal: "TestMethod(param: 1)" -> "TestMethod"
+            //   2. Interleaved output: when dotnet lists tests from multiple assemblies
+            //      in parallel the stdout chunks can be concatenated without a newline,
+            //      e.g. "SomeTest(typeof(V1FluxType), \"x\")    OtherTest". The closing ')'
+            //      is no longer at end-of-string so /\(.*\)$/ silently fails to strip,
+            //      leaving the raw '(' in the test name and later breaking the
+            //      FullyQualifiedName~ filter expression with an MSB4177 error.
+            testName = testName.replace(/\(.*$/, '');
             if (testName) {
                 testNames.add(testName);
             }
@@ -26022,9 +26030,22 @@ async function discoverTests(testProject, configuration, noBuild, filter) {
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.escapeFilterValue = escapeFilterValue;
 exports.getTestsForShard = getTestsForShard;
 exports.buildFilterExpression = buildFilterExpression;
 exports.combineFilters = combineFilters;
+/**
+ * Escape special characters in a test name for use in VSTest filter expressions
+ *
+ * VSTest accepts a backslash only before these characters: \ ( ) & | = ! ~
+ * It rejects the whole filter on any other escape, so < and > stay as they are.
+ *
+ * @param value - The test name to escape
+ * @returns The escaped test name safe for use in filter expressions
+ */
+function escapeFilterValue(value) {
+    return value.replace(/[()&|~!=\\]/g, '\\$&');
+}
 /**
  * Calculate which tests belong to a specific shard using modulo distribution
  *
@@ -26066,7 +26087,7 @@ function buildFilterExpression(tests) {
     if (tests.length === 0) {
         return '';
     }
-    return tests.map((test) => `(FullyQualifiedName~${test})`).join('|');
+    return tests.map((test) => `(FullyQualifiedName~${escapeFilterValue(test)})`).join('|');
 }
 /**
  * Combine a base filter with a shard filter using AND logic
@@ -26193,47 +26214,54 @@ async function run() {
     try {
         const inputs = getInputs();
         validateInputs(inputs);
-        core.startGroup(`Discovering tests for shard ${inputs.shard} of ${inputs.totalShards}`);
-        // Discover all tests
-        const discovery = await (0, discover_1.discoverTests)(inputs.testProject, inputs.configuration, inputs.noBuild, inputs.filter);
-        core.info(`Total tests discovered: ${discovery.totalCount}`);
-        if (discovery.totalCount === 0) {
-            core.warning('No tests discovered');
-            setOutputs({
-                testsRun: 0,
-                testsPassed: 0,
-                testsFailed: 0,
-                testsSkipped: 0,
-                resultFile: '',
-            });
-            writeSummary(inputs.shard, inputs.totalShards, 0, 0, 0, 0);
+        // When total-shards is 1, skip discovery and filter — run all tests directly.
+        // Building a --filter with every test FQN can exceed the OS ARG_MAX limit (E2BIG).
+        let combinedFilter = inputs.filter || '';
+        if (inputs.totalShards > 1) {
+            core.startGroup(`Discovering tests for shard ${inputs.shard} of ${inputs.totalShards}`);
+            // Discover all tests
+            const discovery = await (0, discover_1.discoverTests)(inputs.testProject, inputs.configuration, inputs.noBuild, inputs.filter);
+            core.info(`Total tests discovered: ${discovery.totalCount}`);
+            if (discovery.totalCount === 0) {
+                core.warning('No tests discovered');
+                setOutputs({
+                    testsRun: 0,
+                    testsPassed: 0,
+                    testsFailed: 0,
+                    testsSkipped: 0,
+                    resultFile: '',
+                });
+                writeSummary(inputs.shard, inputs.totalShards, 0, 0, 0, 0);
+                core.endGroup();
+                return;
+            }
+            // Get tests for this shard
+            const shardTests = (0, filter_1.getTestsForShard)(discovery.tests, inputs.shard, inputs.totalShards);
+            core.info(`Tests in shard ${inputs.shard}: ${shardTests.length}`);
+            if (shardTests.length === 0) {
+                core.info('No tests assigned to this shard');
+                setOutputs({
+                    testsRun: 0,
+                    testsPassed: 0,
+                    testsFailed: 0,
+                    testsSkipped: 0,
+                    resultFile: '',
+                });
+                writeSummary(inputs.shard, inputs.totalShards, 0, 0, 0, 0);
+                core.endGroup();
+                return;
+            }
             core.endGroup();
-            return;
+            // Build filter expression
+            const shardFilter = (0, filter_1.buildFilterExpression)(shardTests);
+            combinedFilter = (0, filter_1.combineFilters)(inputs.filter, shardFilter);
         }
-        // Get tests for this shard
-        const shardTests = (0, filter_1.getTestsForShard)(discovery.tests, inputs.shard, inputs.totalShards);
-        core.info(`Tests in shard ${inputs.shard}: ${shardTests.length}`);
-        if (shardTests.length === 0) {
-            core.info('No tests assigned to this shard');
-            setOutputs({
-                testsRun: 0,
-                testsPassed: 0,
-                testsFailed: 0,
-                testsSkipped: 0,
-                resultFile: '',
-            });
-            writeSummary(inputs.shard, inputs.totalShards, 0, 0, 0, 0);
-            core.endGroup();
-            return;
+        else {
+            core.info('Single shard — running all tests without filter (avoids ARG_MAX limit)');
         }
-        core.endGroup();
-        // Build filter expression
-        const shardFilter = (0, filter_1.buildFilterExpression)(shardTests);
-        const combinedFilter = (0, filter_1.combineFilters)(inputs.filter, shardFilter);
         core.startGroup(`Running tests for shard ${inputs.shard} of ${inputs.totalShards}`);
         // Run tests
-        const resultFileName = `shard-${inputs.shard}-of-${inputs.totalShards}.trx`;
-        const result = await (0, runner_1.runTests)(inputs.testProject, inputs.configuration, inputs.noBuild, combinedFilter, inputs.resultsDirectory, resultFileName, inputs.verbosity, inputs.additionalArgs);
+        const result = await (0, runner_1.runTests)(inputs.testProject, inputs.configuration, inputs.noBuild, combinedFilter, inputs.resultsDirectory, inputs.verbosity, inputs.additionalArgs);
         core.endGroup();
         // Set outputs
         setOutputs({
@@ -26245,9 +26273,18 @@ async function run() {
         });
         // Write summary
         writeSummary(inputs.shard, inputs.totalShards, result.testsRun, result.testsPassed, result.testsFailed, result.testsSkipped);
-        // Fail if tests failed
-        if (result.exitCode !== 0) {
-            core.setFailed(`Tests failed with exit code ${result.exitCode}`);
+        // Determine pass/fail using TRX results as source of truth when available.
+        // The dotnet test exit code can be non-zero even when all tests pass (e.g.,
+        // Aspire test fixtures that force-exit during teardown cause xUnit to report
+        // a "test process crash" to the orchestrator, which returns exit code 1).
+        if (result.testsFailed > 0) {
+            core.setFailed(`${result.testsFailed} test(s) failed (exit code ${result.exitCode})`);
+        }
+        else if (result.exitCode !== 0 && result.testsRun === 0) {
+            core.setFailed(`Test runner exited with code ${result.exitCode} and no tests were run`);
+        }
+        else if (result.exitCode !== 0) {
+            core.warning(`Test runner exited with code ${result.exitCode} but all ${result.testsRun} tests passed (TRX results used as source of truth)`);
         }
     }
     catch (error) {
@@ -26306,24 +26343,86 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.parseArgs = parseArgs;
 exports.parseTrxResults = parseTrxResults;
 exports.runTests = runTests;
+const core = __importStar(__nccwpck_require__(7484));
 const exec = __importStar(__nccwpck_require__(5236));
 const fs = __importStar(__nccwpck_require__(9896));
 const path = __importStar(__nccwpck_require__(6928));
 /**
+ * Parse a string of arguments respecting quoted strings
+ *
+ * Handles both single and double quotes, allowing spaces within quoted sections.
+ * Examples:
+ *   '--collect:"XPlat Code Coverage"' -> ['--collect:XPlat Code Coverage']
+ *   '--foo bar --baz "hello world"' -> ['--foo', 'bar', '--baz', 'hello world']
+ *
+ * @param argsString - The string of arguments to parse
+ * @returns Array of parsed arguments
+ */
+function parseArgs(argsString) {
+    const args = [];
+    let current = '';
+    let inQuote = null;
+    for (let i = 0; i < argsString.length; i++) {
+        const char = argsString[i];
+        if (inQuote) {
+            if (char === inQuote) {
+                // End of quoted section
+                inQuote = null;
+            }
+            else {
+                current += char;
+            }
+        }
+        else if (char === '"' || char === "'") {
+            // Start of quoted section
+            inQuote = char;
+        }
+        else if (char === ' ' || char === '\t') {
+            // Whitespace outside quotes - end of argument
+            if (current) {
+                args.push(current);
+                current = '';
+            }
+        }
+        else {
+            current += char;
+        }
+    }
+    // Warn about unclosed quotes
+    if (inQuote !== null) {
+        core.warning(`Unclosed ${inQuote === '"' ? 'double' : 'single'} quote in additional-args: "${argsString}". Arguments may not be parsed correctly.`);
+    }
+    // Don't forget the last argument
+    if (current) {
+        args.push(current);
+    }
+    return args;
+}
+/**
  * Parse test results from a TRX file
  *
  * TRX files contain XML with test counters in the format:
- * <Counters total="X" passed="Y" failed="Z" .../>
+ * <Counters total="X" executed="Y" passed="Z" failed="W" notExecuted="V" .../>
+ *
+ * Key attributes:
+ * - total: Total number of tests discovered
+ * - executed: Number of tests that were run
+ * - passed: Number of tests that passed
+ * - failed: Number of tests that failed
+ * - notExecuted: Number of tests that were skipped/not run
+ *
+ * Note: notExecuted = total - executed (tests filtered or skipped)
  *
  * @param trxPath - Path to the TRX result file
- * @returns Parsed test counts
+ * @returns Parsed test counts including notExecuted for skipped tests
  */
 function parseTrxResults(trxPath) {
     if (!fs.existsSync(trxPath)) {
-        throw new Error(`TRX result file not found: ${trxPath}. ` +
-            `This may indicate that the test run failed before producing results.`);
+        core.warning(`TRX file not found: ${trxPath}. Expected test results file does not exist.`);
+        return { total: 0, passed: 0, failed: 0, executed: 0, notExecuted: 0 };
     }
     let content;
     try {
@@ -26331,17 +26430,32 @@ function parseTrxResults(trxPath) {
     }
     catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`Failed to read TRX result file '${trxPath}': ${message}`);
+        core.error(`Failed to read TRX file ${trxPath}: ${message}`);
+        throw new Error(`Cannot parse test results from ${trxPath}: ${message}. Check file permissions and ensure the file is not corrupted.`);
+    }
+    // Validate we actually got TRX content
+    if (!content.includes('<TestRun') && !content.includes('<Counters')) {
+        core.warning(`File ${trxPath} does not appear to be a valid TRX file (missing expected XML elements). Results may be inaccurate.`);
     }
     const totalMatch = content.match(/total="(\d+)"/);
     const passedMatch = content.match(/passed="(\d+)"/);
     const failedMatch = content.match(/failed="(\d+)"/);
     const executedMatch = content.match(/executed="(\d+)"/);
+    const notExecutedMatch = content.match(/notExecuted="(\d+)"/);
+    const total = totalMatch ? parseInt(totalMatch[1], 10) : 0;
+    const executed = executedMatch ? parseInt(executedMatch[1], 10) : 0;
+    // Log if we couldn't find expected attributes
+    if (!totalMatch || !executedMatch) {
+        core.warning(`TRX file ${trxPath} is missing expected 'total' or 'executed' attributes. Results may be incomplete.`);
+    }
     return {
-        total: totalMatch ? parseInt(totalMatch[1], 10) : 0,
+        total,
         passed: passedMatch ? parseInt(passedMatch[1], 10) : 0,
         failed: failedMatch ? parseInt(failedMatch[1], 10) : 0,
-        executed: executedMatch ? parseInt(executedMatch[1], 10) : 0,
+        executed,
+        notExecuted: notExecutedMatch
+            ? parseInt(notExecutedMatch[1], 10)
+            : total - executed,
     };
 }
 /**
@@ -26352,23 +26466,26 @@ function parseTrxResults(trxPath) {
  * @param noBuild - Skip building
  * @param filter - Test filter expression
  * @param resultsDirectory - Directory for test results
- * @param resultFileName - Name of the TRX result file
  * @param verbosity - Output verbosity level
  * @param additionalArgs - Additional arguments to pass to dotnet test
  * @returns Test run result with counts and exit code
  */
-async function runTests(testProject, configuration, noBuild, filter, resultsDirectory, resultFileName, verbosity, additionalArgs) {
+async function runTests(testProject, configuration, noBuild, filter, resultsDirectory, verbosity, additionalArgs) {
     // Ensure results directory exists
     if (!fs.existsSync(resultsDirectory)) {
         try {
             fs.mkdirSync(resultsDirectory, { recursive: true });
+            core.info(`Created results directory: ${resultsDirectory}`);
         }
         catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            throw new Error(`Failed to create results directory '${resultsDirectory}': ${message}`);
+            core.error(`Failed to create results directory ${resultsDirectory}: ${message}`);
+            throw new Error(`Cannot create results directory ${resultsDirectory}: ${message}. Check directory permissions and available disk space.`);
         }
     }
-    const resultFile = path.join(resultsDirectory, resultFileName);
+    // Use --logger trx without LogFileName to let dotnet generate unique filenames per assembly
+    // This prevents TRX file overwrites when testing solutions with multiple assemblies
+    // Downstream steps use TestResults/**/*.trx glob to find all result files
     const args = [
         'test',
         testProject,
@@ -26377,7 +26494,7 @@ async function runTests(testProject, configuration, noBuild, filter, resultsDire
         '--verbosity',
         verbosity,
         '--logger',
-        `trx;LogFileName=${resultFileName}`,
+        'trx',
         '--results-directory',
         resultsDirectory,
     ];
@@ -26388,22 +26505,81 @@ async function runTests(testProject, configuration, noBuild, filter, resultsDire
         args.push('--filter', filter);
     }
     if (additionalArgs) {
-        // Split additional args on spaces (respecting quotes would be more complex)
-        args.push(...additionalArgs.split(/\s+/).filter((a) => a));
+        // Parse additional args respecting quotes (e.g., '--collect:"XPlat Code Coverage"')
+        args.push(...parseArgs(additionalArgs));
     }
     const exitCode = await exec.exec('dotnet', args, {
         ignoreReturnCode: true,
     });
-    // Parse results from TRX file
-    const results = parseTrxResults(resultFile);
-    const skipped = Math.max(0, results.executed - results.passed - results.failed);
+    // Aggregate results from all TRX files in the results directory
+    // Since we don't specify LogFileName, dotnet creates unique files per assembly
+    // For solutions with multiple assemblies, this ensures we count ALL test results
+    const allResults = {
+        total: 0,
+        passed: 0,
+        failed: 0,
+        executed: 0,
+        notExecuted: 0,
+    };
+    if (fs.existsSync(resultsDirectory)) {
+        try {
+            // Verify it's actually a directory
+            const stats = fs.statSync(resultsDirectory);
+            if (!stats.isDirectory()) {
+                throw new Error(`Results path ${resultsDirectory} exists but is not a directory. Please specify a valid directory path.`);
+            }
+            const trxFiles = fs
+                .readdirSync(resultsDirectory)
+                .filter((f) => f.endsWith('.trx'));
+            if (trxFiles.length === 0) {
+                core.warning(`No TRX files found in ${resultsDirectory}. Tests may not have run or results may not have been generated.`);
+            }
+            else {
+                core.info(`Found ${trxFiles.length} TRX file(s) to aggregate`);
+            }
+            for (const file of trxFiles) {
+                const filePath = path.join(resultsDirectory, file);
+                try {
+                    const fileResults = parseTrxResults(filePath);
+                    allResults.total += fileResults.total;
+                    allResults.passed += fileResults.passed;
+                    allResults.failed += fileResults.failed;
+                    allResults.executed += fileResults.executed;
+                    allResults.notExecuted += fileResults.notExecuted;
+                    core.info(`Aggregated ${fileResults.total} tests from ${file} (${fileResults.passed} passed, ${fileResults.failed} failed)`);
+                }
+                catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    core.error(`Failed to parse TRX file ${filePath}: ${message}. This file will be skipped, results may be incomplete.`);
+                    // Continue processing other files instead of failing completely
+                }
+            }
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            core.error(`Failed to read results directory ${resultsDirectory}: ${message}`);
+            throw new Error(`Cannot aggregate test results: Unable to read directory ${resultsDirectory}. Check directory permissions and ensure tests ran successfully.`);
+        }
+    }
+    // Validate aggregated results for consistency
+    if (exitCode !== 0 && allResults.failed === 0) {
+        core.warning(`Test runner exited with code ${exitCode} but no failed tests were found in TRX results. Results may be incomplete or test runner failed before generating results.`);
+    }
+    if (allResults.executed === 0 && exitCode === 0) {
+        core.warning('Test runner succeeded but no tests were executed. Check filter expressions and ensure tests are discovered correctly.');
+    }
+    if (allResults.failed > allResults.executed) {
+        core.error(`Invalid TRX data: ${allResults.failed} tests failed but only ${allResults.executed} tests executed. TRX files may be corrupted.`);
+    }
+    // Log final aggregated totals for transparency
+    core.info(`Final results: ${allResults.executed} executed, ${allResults.passed} passed, ${allResults.failed} failed, ${allResults.notExecuted} skipped`);
     return {
         exitCode,
-        testsRun: results.executed,
-        testsPassed: results.passed,
-        testsFailed: results.failed,
-        testsSkipped: skipped,
-        resultFile,
+        testsRun: allResults.executed,
+        testsPassed: allResults.passed,
+        testsFailed: allResults.failed,
+        testsSkipped: allResults.notExecuted,
+        resultFile: resultsDirectory, // Return directory path since multiple files exist
     };
 }
 

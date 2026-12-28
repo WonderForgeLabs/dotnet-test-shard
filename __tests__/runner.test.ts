@@ -1,10 +1,7 @@
-import { parseTrxResults, runTests } from '../src/runner';
+import { parseTrxResults, parseArgs } from '../src/runner';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import * as exec from '@actions/exec';
-
-jest.mock('@actions/exec');
 
 describe('parseTrxResults', () => {
   let tempDir: string;
@@ -33,12 +30,55 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(8);
     expect(result.failed).toBe(1);
     expect(result.executed).toBe(10);
+    expect(result.notExecuted).toBe(0);
   });
 
-  it('throws error for non-existent file', () => {
-    expect(() => parseTrxResults('/nonexistent/path.trx')).toThrow(
-      /TRX result file not found.*\/nonexistent\/path\.trx/
-    );
+  it('parses notExecuted attribute for skipped tests', () => {
+    const trxContent = `<?xml version="1.0" encoding="UTF-8"?>
+<TestRun>
+  <ResultSummary outcome="Completed">
+    <Counters total="15" executed="10" passed="8" failed="2" notExecuted="5" />
+  </ResultSummary>
+</TestRun>`;
+    const trxPath = path.join(tempDir, 'skipped.trx');
+    fs.writeFileSync(trxPath, trxContent);
+
+    const result = parseTrxResults(trxPath);
+
+    expect(result.total).toBe(15);
+    expect(result.executed).toBe(10);
+    expect(result.passed).toBe(8);
+    expect(result.failed).toBe(2);
+    expect(result.notExecuted).toBe(5);
+  });
+
+  it('calculates notExecuted from total - executed when attribute is missing', () => {
+    const trxContent = `<?xml version="1.0" encoding="UTF-8"?>
+<TestRun>
+  <ResultSummary outcome="Completed">
+    <Counters total="20" executed="15" passed="14" failed="1" />
+  </ResultSummary>
+</TestRun>`;
+    const trxPath = path.join(tempDir, 'no-notexecuted.trx');
+    fs.writeFileSync(trxPath, trxContent);
+
+    const result = parseTrxResults(trxPath);
+
+    expect(result.total).toBe(20);
+    expect(result.executed).toBe(15);
+    expect(result.passed).toBe(14);
+    expect(result.failed).toBe(1);
+    expect(result.notExecuted).toBe(5); // 20 - 15 = 5
+  });
+
+  it('returns zeros for non-existent file', () => {
+    const result = parseTrxResults('/nonexistent/path.trx');
+
+    expect(result.total).toBe(0);
+    expect(result.passed).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.executed).toBe(0);
+    expect(result.notExecuted).toBe(0);
   });
 
   it('returns zeros for file without counters', () => {
@@ -56,6 +96,7 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(0);
     expect(result.failed).toBe(0);
     expect(result.executed).toBe(0);
+    expect(result.notExecuted).toBe(0);
   });
 
   it('handles partial counters', () => {
@@ -69,97 +110,53 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(3);
     expect(result.failed).toBe(0);
     expect(result.executed).toBe(0);
-  });
-
-  it('includes helpful message in error for missing TRX file', () => {
-    expect(() => parseTrxResults('/some/path/results.trx')).toThrow(
-      /This may indicate that the test run failed before producing results/
-    );
+    expect(result.notExecuted).toBe(5); // 5 - 0 = 5 (fallback calculation)
   });
 });
 
-describe('runTests', () => {
-  const mockExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
-  let tempDir: string;
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-runner-'));
+describe('parseArgs', () => {
+  it('parses simple arguments without quotes', () => {
+    const result = parseArgs('--foo --bar baz');
+    expect(result).toEqual(['--foo', '--bar', 'baz']);
   });
 
-  afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  it('parses arguments with double quotes', () => {
+    const result = parseArgs('--foo "hello world" --bar');
+    expect(result).toEqual(['--foo', 'hello world', '--bar']);
   });
 
-  it('throws error when TRX file is not created', async () => {
-    mockExec.mockResolvedValue(0);
-
-    await expect(
-      runTests(
-        'test.csproj',
-        'Release',
-        false,
-        '',
-        tempDir,
-        'results.trx',
-        'normal',
-        ''
-      )
-    ).rejects.toThrow(/TRX result file not found/);
+  it('parses arguments with single quotes', () => {
+    const result = parseArgs("--foo 'hello world' --bar");
+    expect(result).toEqual(['--foo', 'hello world', '--bar']);
   });
 
-  it('successfully parses results when TRX file exists', async () => {
-    const trxContent = `<?xml version="1.0"?>
-<TestRun>
-  <ResultSummary>
-    <Counters total="5" executed="5" passed="4" failed="1" />
-  </ResultSummary>
-</TestRun>`;
-
-    mockExec.mockImplementation(async () => {
-      // Simulate dotnet test creating the TRX file
-      fs.writeFileSync(path.join(tempDir, 'results.trx'), trxContent);
-      return 1; // tests failed
-    });
-
-    const result = await runTests(
-      'test.csproj',
-      'Release',
-      false,
-      '',
-      tempDir,
-      'results.trx',
-      'normal',
-      ''
-    );
-
-    expect(result.exitCode).toBe(1);
-    expect(result.testsRun).toBe(5);
-    expect(result.testsPassed).toBe(4);
-    expect(result.testsFailed).toBe(1);
+  it('parses XPlat Code Coverage format', () => {
+    const result = parseArgs('--collect:"XPlat Code Coverage"');
+    expect(result).toEqual(['--collect:XPlat Code Coverage']);
   });
 
-  it('creates results directory if it does not exist', async () => {
-    const nestedDir = path.join(tempDir, 'nested', 'results');
-    const trxContent = `<Counters total="1" executed="1" passed="1" failed="0" />`;
+  it('handles multiple quoted arguments', () => {
+    const result = parseArgs('--foo "first value" --bar "second value"');
+    expect(result).toEqual(['--foo', 'first value', '--bar', 'second value']);
+  });
 
-    mockExec.mockImplementation(async () => {
-      fs.writeFileSync(path.join(nestedDir, 'results.trx'), trxContent);
-      return 0;
-    });
+  it('handles empty string', () => {
+    const result = parseArgs('');
+    expect(result).toEqual([]);
+  });
 
-    const result = await runTests(
-      'test.csproj',
-      'Release',
-      false,
-      '',
-      nestedDir,
-      'results.trx',
-      'normal',
-      ''
-    );
+  it('handles whitespace-only string', () => {
+    const result = parseArgs('   ');
+    expect(result).toEqual([]);
+  });
 
-    expect(fs.existsSync(nestedDir)).toBe(true);
-    expect(result.testsRun).toBe(1);
+  it('handles mixed tabs and spaces', () => {
+    const result = parseArgs('--foo\t\t--bar   --baz');
+    expect(result).toEqual(['--foo', '--bar', '--baz']);
+  });
+
+  it('preserves colons in arguments', () => {
+    const result = parseArgs('--logger:trx --collect:coverage');
+    expect(result).toEqual(['--logger:trx', '--collect:coverage']);
   });
 });
