@@ -1,7 +1,10 @@
-import { parseTrxResults, parseArgs } from '../src/runner';
+import { parseTrxResults, parseArgs, runTests } from '../src/runner';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as exec from '@actions/exec';
+
+const mockExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
 
 describe('parseTrxResults', () => {
   let tempDir: string;
@@ -158,5 +161,272 @@ describe('parseArgs', () => {
   it('preserves colons in arguments', () => {
     const result = parseArgs('--logger:trx --collect:coverage');
     expect(result).toEqual(['--logger:trx', '--collect:coverage']);
+  });
+});
+
+describe('runTests', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runTests-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('creates results directory if it does not exist', async () => {
+    const resultsDir = path.join(tempDir, 'new-results');
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      resultsDir,
+      'normal',
+      ''
+    );
+
+    expect(fs.existsSync(resultsDir)).toBe(true);
+  });
+
+  it('builds correct arguments for basic test run', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'normal',
+      ''
+    );
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'dotnet',
+      [
+        'test',
+        'MyProject.csproj',
+        '--configuration',
+        'Release',
+        '--verbosity',
+        'normal',
+        '--logger',
+        'trx',
+        '--results-directory',
+        tempDir,
+      ],
+      expect.objectContaining({ ignoreReturnCode: true })
+    );
+  });
+
+  it('includes --no-build flag when noBuild is true', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Debug',
+      true,
+      '',
+      tempDir,
+      'minimal',
+      ''
+    );
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'dotnet',
+      expect.arrayContaining(['--no-build']),
+      expect.any(Object)
+    );
+  });
+
+  it('includes --filter parameter when filter is provided', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      'Category=Unit',
+      tempDir,
+      'normal',
+      ''
+    );
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'dotnet',
+      expect.arrayContaining(['--filter', 'Category=Unit']),
+      expect.any(Object)
+    );
+  });
+
+  it('splits additionalArgs, keeping quoted parts whole', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'normal',
+      '--blame --collect:"XPlat Code Coverage"'
+    );
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'dotnet',
+      expect.arrayContaining(['--blame', '--collect:XPlat Code Coverage']),
+      expect.any(Object)
+    );
+  });
+
+  it('handles multiple spaces in additionalArgs', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'normal',
+      '--blame   --parallel'
+    );
+
+    // Should filter out empty strings from split
+    const callArgs = mockExec.mock.calls[0][1] as string[];
+    expect(callArgs).toContain('--blame');
+    expect(callArgs).toContain('--parallel');
+    expect(callArgs.filter((a) => a === '')).toHaveLength(0);
+  });
+
+  it('returns correct result with TRX file parsing', async () => {
+    const trxContent = `<?xml version="1.0" encoding="UTF-8"?>
+<TestRun>
+  <ResultSummary outcome="Completed">
+    <Counters total="10" executed="10" passed="8" failed="1" />
+  </ResultSummary>
+</TestRun>`;
+    const trxPath = path.join(tempDir, 'test-results.trx');
+    fs.writeFileSync(trxPath, trxContent);
+
+    mockExec.mockResolvedValue(0);
+
+    const result = await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'normal',
+      ''
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.testsRun).toBe(10);
+    expect(result.testsPassed).toBe(8);
+    expect(result.testsFailed).toBe(1);
+    expect(result.testsSkipped).toBe(0); // total - executed
+    expect(result.resultFile).toBe(tempDir);
+  });
+
+  it('returns exit code from exec', async () => {
+    mockExec.mockResolvedValue(1);
+
+    const result = await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'normal',
+      ''
+    );
+
+    expect(result.exitCode).toBe(1);
+  });
+
+  it('handles missing TRX file gracefully', async () => {
+    mockExec.mockResolvedValue(0);
+
+    const result = await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'normal',
+      ''
+    );
+
+    expect(result.testsRun).toBe(0);
+    expect(result.testsPassed).toBe(0);
+    expect(result.testsFailed).toBe(0);
+    expect(result.testsSkipped).toBe(0);
+  });
+
+  it('adds up the results of every TRX file', async () => {
+    fs.writeFileSync(
+      path.join(tempDir, 'a.trx'),
+      `<Counters total="10" executed="7" passed="5" failed="2" notExecuted="3" />`
+    );
+    fs.writeFileSync(
+      path.join(tempDir, 'b.trx'),
+      `<Counters total="4" executed="4" passed="4" failed="0" notExecuted="0" />`
+    );
+    mockExec.mockResolvedValue(1);
+
+    const result = await runTests('My.slnx', 'Release', false, '', tempDir, 'normal', '');
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      testsRun: 11,
+      testsPassed: 9,
+      testsFailed: 2,
+      testsSkipped: 3,
+    });
+  });
+
+  it('combines noBuild and filter parameters', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      true,
+      'FullyQualifiedName~Test1',
+      tempDir,
+      'normal',
+      ''
+    );
+
+    const callArgs = mockExec.mock.calls[0][1] as string[];
+    expect(callArgs).toContain('--no-build');
+    expect(callArgs).toContain('--filter');
+    expect(callArgs).toContain('FullyQualifiedName~Test1');
+  });
+
+  it('uses different verbosity levels', async () => {
+    mockExec.mockResolvedValue(0);
+
+    await runTests(
+      'MyProject.csproj',
+      'Release',
+      false,
+      '',
+      tempDir,
+      'detailed',
+      ''
+    );
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'dotnet',
+      expect.arrayContaining(['--verbosity', 'detailed']),
+      expect.any(Object)
+    );
   });
 });

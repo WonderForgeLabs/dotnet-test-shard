@@ -106,7 +106,7 @@ jobs:
         if: always()
         with:
           name: test-results-shard-${{ matrix.shard }}
-          path: TestResults/
+          path: TestResults/**/*.trx
           retention-days: 7
 
   report:
@@ -179,7 +179,7 @@ Pass any additional arguments to `dotnet test` using `additional-args`:
 | `tests-passed` | Number of tests passed |
 | `tests-failed` | Number of tests failed |
 | `tests-skipped` | Number of tests skipped |
-| `result-file` | Path to the TRX result file |
+| `result-file` | Path to the directory containing TRX result files |
 
 ## How It Works
 
@@ -284,6 +284,19 @@ act -j verify-tests
 ```
 
 See also: [How to Test GitHub Actions](https://blog.codacy.com/how-to-test-github-actions)
+
+## Claude Code Integration
+
+This repository includes [Claude Code](https://claude.ai/code) GitHub Actions for automated code review and issue assistance:
+
+- **Automated PR Reviews**: Claude reviews pull requests automatically when opened or updated
+- **Issue/PR Assistance**: Mention `@claude` in any issue or PR comment to get help
+
+### Configuration
+
+Claude Code permissions are defined in `.claude/settings.json`. The GitHub workflows are in:
+- `.github/workflows/claude.yml` - Responds to `@claude` mentions
+- `.github/workflows/claude-code-review.yml` - Automatic PR reviews
 
 ## Contributing
 
