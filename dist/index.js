@@ -25937,6 +25937,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.parseTestOutput = parseTestOutput;
 exports.discoverTests = discoverTests;
 const exec = __importStar(__nccwpck_require__(5236));
+const core = __importStar(__nccwpck_require__(7484));
 /**
  * Parse test names from dotnet test --list-tests output
  *
@@ -26003,6 +26004,17 @@ async function discoverTests(testProject, configuration, noBuild, filter) {
     });
     // Parse tests even if exit code is non-zero (may have warnings)
     const tests = parseTestOutput(output);
+    // If no tests found and exit code is non-zero, throw an error with stderr output
+    if (tests.length === 0 && exitCode !== 0) {
+        const errorMessage = errorOutput.trim() || output.trim() || 'Unknown error';
+        throw new Error(`Test discovery failed with exit code ${exitCode}: ${errorMessage}`);
+    }
+    // Warn if exit code is non-zero but tests were found (may indicate partial failure)
+    if (tests.length > 0 && exitCode !== 0) {
+        core.warning(`Test discovery completed with non-zero exit code ${exitCode}. ` +
+            `Found ${tests.length} tests but there may have been errors. ` +
+            (errorOutput.trim() ? `stderr: ${errorOutput.trim()}` : ''));
+    }
     return {
         tests,
         totalCount: tests.length,
@@ -26278,6 +26290,9 @@ async function run() {
     catch (error) {
         if (error instanceof Error) {
             core.setFailed(error.message);
+            if (error.stack) {
+                core.error(error.stack);
+            }
         }
         else {
             core.setFailed('An unexpected error occurred');
