@@ -188,3 +188,175 @@ describe('discoverTests', () => {
     expect(result.totalCount).toBe(0);
   });
 });
+
+const mockDiscoverExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
+
+describe('discoverTests arguments and output', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('builds correct args for basic discovery', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(
+          Buffer.from(`
+The following Tests are available:
+    Namespace.Test1
+    Namespace.Test2
+`)
+        );
+      }
+      return 0;
+    });
+
+    const result = await discoverTests('MyProject.csproj', 'Release', false, '');
+
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
+      'dotnet',
+      ['test', 'MyProject.csproj', '--configuration', 'Release', '--list-tests'],
+      expect.any(Object)
+    );
+    expect(result.tests).toEqual(['Namespace.Test1', 'Namespace.Test2']);
+    expect(result.totalCount).toBe(2);
+  });
+
+  it('includes --no-build flag when noBuild is true', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(Buffer.from(''));
+      }
+      return 0;
+    });
+
+    await discoverTests('MyProject.csproj', 'Debug', true, '');
+
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
+      'dotnet',
+      ['test', 'MyProject.csproj', '--configuration', 'Debug', '--list-tests', '--no-build'],
+      expect.any(Object)
+    );
+  });
+
+  it('includes --filter parameter when filter is provided', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(Buffer.from(''));
+      }
+      return 0;
+    });
+
+    await discoverTests('MyProject.csproj', 'Release', false, 'Category=Unit');
+
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
+      'dotnet',
+      [
+        'test',
+        'MyProject.csproj',
+        '--configuration',
+        'Release',
+        '--list-tests',
+        '--filter',
+        'Category=Unit',
+      ],
+      expect.any(Object)
+    );
+  });
+
+  it('combines --no-build and --filter when both are provided', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(Buffer.from(''));
+      }
+      return 0;
+    });
+
+    await discoverTests('MyProject.csproj', 'Release', true, 'Category=Integration');
+
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
+      'dotnet',
+      [
+        'test',
+        'MyProject.csproj',
+        '--configuration',
+        'Release',
+        '--list-tests',
+        '--no-build',
+        '--filter',
+        'Category=Integration',
+      ],
+      expect.any(Object)
+    );
+  });
+
+  it('returns tests even when exit code is non-zero', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(
+          Buffer.from(`
+The following Tests are available:
+    Test.PartialResult
+`)
+        );
+      }
+      if (options?.listeners?.stderr) {
+        options.listeners.stderr(Buffer.from('Some warning message'));
+      }
+      return 1; // Non-zero exit code
+    });
+
+    const result = await discoverTests('MyProject.csproj', 'Release', false, '');
+
+    expect(result.tests).toEqual(['Test.PartialResult']);
+    expect(result.totalCount).toBe(1);
+  });
+
+  it('handles stderr output', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(
+          Buffer.from(`
+    ValidTest
+`)
+        );
+      }
+      if (options?.listeners?.stderr) {
+        options.listeners.stderr(Buffer.from('Warning: something happened'));
+      }
+      return 0;
+    });
+
+    const result = await discoverTests('MyProject.csproj', 'Release', false, '');
+
+    expect(result.tests).toEqual(['ValidTest']);
+    expect(result.totalCount).toBe(1);
+  });
+
+  it('returns empty array when no tests found', async () => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(Buffer.from('No tests found'));
+      }
+      return 0;
+    });
+
+    const result = await discoverTests('MyProject.csproj', 'Release', false, '');
+
+    expect(result.tests).toEqual([]);
+    expect(result.totalCount).toBe(0);
+  });
+
+  it('uses ignoreReturnCode option', async () => {
+    mockDiscoverExec.mockImplementation(async () => 0);
+
+    await discoverTests('MyProject.csproj', 'Release', false, '');
+
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
+      'dotnet',
+      expect.any(Array),
+      expect.objectContaining({
+        ignoreReturnCode: true,
+      })
+    );
+  });
+});
