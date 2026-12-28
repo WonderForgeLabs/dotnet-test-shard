@@ -104,7 +104,7 @@ dotnet test --list-tests
 
 ## Important Notes
 
-- Node.js 22 required (see `.nvmrc`)
+- Node.js required, at the version in `.nvmrc`
 - Pre-commit hook runs build and checks for uncommitted dist/ changes
   - If dist/ has changes after commit, you must stage them: `git add dist/`
 - CI verifies dist/ is up-to-date via `verify-dist` job
