@@ -1,10 +1,9 @@
-import { parseTrxResults, runTests } from '../src/runner';
+import { parseTrxResults, parseArgs, runTests } from '../src/runner';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as exec from '@actions/exec';
 
-// Get the mocked exec function
 const mockExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
 
 describe('parseTrxResults', () => {
@@ -34,6 +33,45 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(8);
     expect(result.failed).toBe(1);
     expect(result.executed).toBe(10);
+    expect(result.notExecuted).toBe(0);
+  });
+
+  it('parses notExecuted attribute for skipped tests', () => {
+    const trxContent = `<?xml version="1.0" encoding="UTF-8"?>
+<TestRun>
+  <ResultSummary outcome="Completed">
+    <Counters total="15" executed="10" passed="8" failed="2" notExecuted="5" />
+  </ResultSummary>
+</TestRun>`;
+    const trxPath = path.join(tempDir, 'skipped.trx');
+    fs.writeFileSync(trxPath, trxContent);
+
+    const result = parseTrxResults(trxPath);
+
+    expect(result.total).toBe(15);
+    expect(result.executed).toBe(10);
+    expect(result.passed).toBe(8);
+    expect(result.failed).toBe(2);
+    expect(result.notExecuted).toBe(5);
+  });
+
+  it('calculates notExecuted from total - executed when attribute is missing', () => {
+    const trxContent = `<?xml version="1.0" encoding="UTF-8"?>
+<TestRun>
+  <ResultSummary outcome="Completed">
+    <Counters total="20" executed="15" passed="14" failed="1" />
+  </ResultSummary>
+</TestRun>`;
+    const trxPath = path.join(tempDir, 'no-notexecuted.trx');
+    fs.writeFileSync(trxPath, trxContent);
+
+    const result = parseTrxResults(trxPath);
+
+    expect(result.total).toBe(20);
+    expect(result.executed).toBe(15);
+    expect(result.passed).toBe(14);
+    expect(result.failed).toBe(1);
+    expect(result.notExecuted).toBe(5); // 20 - 15 = 5
   });
 
   it('returns zeros for non-existent file', () => {
@@ -43,6 +81,7 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(0);
     expect(result.failed).toBe(0);
     expect(result.executed).toBe(0);
+    expect(result.notExecuted).toBe(0);
   });
 
   it('returns zeros for file without counters', () => {
@@ -60,6 +99,7 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(0);
     expect(result.failed).toBe(0);
     expect(result.executed).toBe(0);
+    expect(result.notExecuted).toBe(0);
   });
 
   it('handles partial counters', () => {
@@ -73,6 +113,54 @@ describe('parseTrxResults', () => {
     expect(result.passed).toBe(3);
     expect(result.failed).toBe(0);
     expect(result.executed).toBe(0);
+    expect(result.notExecuted).toBe(5); // 5 - 0 = 5 (fallback calculation)
+  });
+});
+
+describe('parseArgs', () => {
+  it('parses simple arguments without quotes', () => {
+    const result = parseArgs('--foo --bar baz');
+    expect(result).toEqual(['--foo', '--bar', 'baz']);
+  });
+
+  it('parses arguments with double quotes', () => {
+    const result = parseArgs('--foo "hello world" --bar');
+    expect(result).toEqual(['--foo', 'hello world', '--bar']);
+  });
+
+  it('parses arguments with single quotes', () => {
+    const result = parseArgs("--foo 'hello world' --bar");
+    expect(result).toEqual(['--foo', 'hello world', '--bar']);
+  });
+
+  it('parses XPlat Code Coverage format', () => {
+    const result = parseArgs('--collect:"XPlat Code Coverage"');
+    expect(result).toEqual(['--collect:XPlat Code Coverage']);
+  });
+
+  it('handles multiple quoted arguments', () => {
+    const result = parseArgs('--foo "first value" --bar "second value"');
+    expect(result).toEqual(['--foo', 'first value', '--bar', 'second value']);
+  });
+
+  it('handles empty string', () => {
+    const result = parseArgs('');
+    expect(result).toEqual([]);
+  });
+
+  it('handles whitespace-only string', () => {
+    const result = parseArgs('   ');
+    expect(result).toEqual([]);
+  });
+
+  it('handles mixed tabs and spaces', () => {
+    const result = parseArgs('--foo\t\t--bar   --baz');
+    expect(result).toEqual(['--foo', '--bar', '--baz']);
+  });
+
+  it('preserves colons in arguments', () => {
+    const result = parseArgs('--logger:trx --collect:coverage');
+    expect(result).toEqual(['--logger:trx', '--collect:coverage']);
   });
 });
 
@@ -98,7 +186,6 @@ describe('runTests', () => {
       false,
       '',
       resultsDir,
-      'results.trx',
       'normal',
       ''
     );
@@ -115,7 +202,6 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'results.trx',
       'normal',
       ''
     );
@@ -130,7 +216,7 @@ describe('runTests', () => {
         '--verbosity',
         'normal',
         '--logger',
-        'trx;LogFileName=results.trx',
+        'trx',
         '--results-directory',
         tempDir,
       ],
@@ -147,7 +233,6 @@ describe('runTests', () => {
       true,
       '',
       tempDir,
-      'results.trx',
       'minimal',
       ''
     );
@@ -168,7 +253,6 @@ describe('runTests', () => {
       false,
       'Category=Unit',
       tempDir,
-      'results.trx',
       'normal',
       ''
     );
@@ -180,7 +264,7 @@ describe('runTests', () => {
     );
   });
 
-  it('splits additionalArgs on spaces and adds them', async () => {
+  it('splits additionalArgs, keeping quoted parts whole', async () => {
     mockExec.mockResolvedValue(0);
 
     await runTests(
@@ -189,14 +273,13 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'results.trx',
       'normal',
       '--blame --collect:"XPlat Code Coverage"'
     );
 
     expect(mockExec).toHaveBeenCalledWith(
       'dotnet',
-      expect.arrayContaining(['--blame', '--collect:"XPlat', 'Code', 'Coverage"']),
+      expect.arrayContaining(['--blame', '--collect:XPlat Code Coverage']),
       expect.any(Object)
     );
   });
@@ -210,7 +293,6 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'results.trx',
       'normal',
       '--blame   --parallel'
     );
@@ -240,7 +322,6 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'test-results.trx',
       'normal',
       ''
     );
@@ -249,8 +330,8 @@ describe('runTests', () => {
     expect(result.testsRun).toBe(10);
     expect(result.testsPassed).toBe(8);
     expect(result.testsFailed).toBe(1);
-    expect(result.testsSkipped).toBe(1); // 10 executed - 8 passed - 1 failed = 1 skipped
-    expect(result.resultFile).toBe(trxPath);
+    expect(result.testsSkipped).toBe(0); // total - executed
+    expect(result.resultFile).toBe(tempDir);
   });
 
   it('returns exit code from exec', async () => {
@@ -262,7 +343,6 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'results.trx',
       'normal',
       ''
     );
@@ -279,7 +359,6 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'nonexistent.trx',
       'normal',
       ''
     );
@@ -290,49 +369,26 @@ describe('runTests', () => {
     expect(result.testsSkipped).toBe(0);
   });
 
-  it('calculates skipped tests correctly when executed exceeds passed+failed', async () => {
-    const trxContent = `<Counters total="10" executed="10" passed="5" failed="2" />`;
-    const trxPath = path.join(tempDir, 'results.trx');
-    fs.writeFileSync(trxPath, trxContent);
-
-    mockExec.mockResolvedValue(0);
-
-    const result = await runTests(
-      'MyProject.csproj',
-      'Release',
-      false,
-      '',
-      tempDir,
-      'results.trx',
-      'normal',
-      ''
+  it('adds up the results of every TRX file', async () => {
+    fs.writeFileSync(
+      path.join(tempDir, 'a.trx'),
+      `<Counters total="10" executed="7" passed="5" failed="2" notExecuted="3" />`
     );
-
-    // skipped = executed - passed - failed = 10 - 5 - 2 = 3
-    expect(result.testsSkipped).toBe(3);
-  });
-
-  it('does not return negative skipped count', async () => {
-    // Edge case where passed + failed > executed (shouldn't happen but handle gracefully)
-    const trxContent = `<Counters total="10" executed="5" passed="4" failed="3" />`;
-    const trxPath = path.join(tempDir, 'results.trx');
-    fs.writeFileSync(trxPath, trxContent);
-
-    mockExec.mockResolvedValue(0);
-
-    const result = await runTests(
-      'MyProject.csproj',
-      'Release',
-      false,
-      '',
-      tempDir,
-      'results.trx',
-      'normal',
-      ''
+    fs.writeFileSync(
+      path.join(tempDir, 'b.trx'),
+      `<Counters total="4" executed="4" passed="4" failed="0" notExecuted="0" />`
     );
+    mockExec.mockResolvedValue(1);
 
-    // skipped should be 0, not negative (Math.max(0, 5 - 4 - 3) = 0)
-    expect(result.testsSkipped).toBe(0);
+    const result = await runTests('My.slnx', 'Release', false, '', tempDir, 'normal', '');
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      testsRun: 11,
+      testsPassed: 9,
+      testsFailed: 2,
+      testsSkipped: 3,
+    });
   });
 
   it('combines noBuild and filter parameters', async () => {
@@ -344,7 +400,6 @@ describe('runTests', () => {
       true,
       'FullyQualifiedName~Test1',
       tempDir,
-      'results.trx',
       'normal',
       ''
     );
@@ -364,7 +419,6 @@ describe('runTests', () => {
       false,
       '',
       tempDir,
-      'results.trx',
       'detailed',
       ''
     );

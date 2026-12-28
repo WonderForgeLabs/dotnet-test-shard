@@ -1,8 +1,9 @@
 import { parseTestOutput, discoverTests } from '../src/discover';
 import * as exec from '@actions/exec';
+import * as core from '@actions/core';
 
-// Get the mocked exec function
-const mockExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
+jest.mock('@actions/exec');
+jest.mock('@actions/core');
 
 describe('parseTestOutput', () => {
   it('extracts test names from indented lines', () => {
@@ -72,6 +73,27 @@ Total: 2 tests
     expect(tests).toEqual(['Alpha.Test', 'Beta.Test', 'Zebra.Test']);
   });
 
+  it('handles interleaved output from parallel assembly discovery', () => {
+    // When dotnet lists tests from multiple assemblies in parallel, stdout chunks
+    // from different assemblies can be concatenated on the same line without a
+    // newline separator, e.g.:
+    //   "    Ns.A.TheoryTest(typeof(V1FluxType), \"FluxType\")    Ns.B.OtherTest"
+    // The closing ')' is no longer at end-of-string, so the old /\(.*\)$/ regex
+    // would silently fail to strip params, emitting the raw '(' into the filter
+    // and causing MSB4177 "Invalid property" errors in dotnet test.
+    const output = `
+The following Tests are available:
+    Platform.Entities.Tests.AllKindsShouldHaveCorrectKind(type: typeof(V1FluxType), expectedKind: "FluxType")    WonderForge.Tests.Platform.ApiTests.SomeOtherTest
+    WonderForge.Tests.Platform.NormalTest
+`;
+    const tests = parseTestOutput(output);
+    // The interleaved line must be stripped to just the base method name;
+    // the trailing "    WonderForge.Tests..." after the ')' is discarded.
+    expect(tests).toContain('Platform.Entities.Tests.AllKindsShouldHaveCorrectKind');
+    // No parentheses should survive into the output
+    expect(tests.every((t) => !t.includes('('))).toBe(true);
+  });
+
   it('handles various indentation levels', () => {
     const output = `
     Test1
@@ -85,12 +107,97 @@ Total: 2 tests
 });
 
 describe('discoverTests', () => {
+  const mockExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
+  const mockWarning = core.warning as jest.MockedFunction<typeof core.warning>;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('throws error when no tests found and exit code is non-zero', async () => {
+    mockExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stderr) {
+        options.listeners.stderr(Buffer.from('Build failed: missing dependency'));
+      }
+      return 1; // non-zero exit code
+    });
+
+    await expect(
+      discoverTests('test.csproj', 'Release', false, '')
+    ).rejects.toThrow(/Test discovery failed with exit code 1.*Build failed/);
+  });
+
+  it('throws error with stdout when stderr is empty', async () => {
+    mockExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(Buffer.from('Error: Project not found'));
+      }
+      return 1;
+    });
+
+    await expect(
+      discoverTests('test.csproj', 'Release', false, '')
+    ).rejects.toThrow(/Test discovery failed with exit code 1.*Project not found/);
+  });
+
+  it('warns when tests found but exit code is non-zero', async () => {
+    mockExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(
+          Buffer.from('The following Tests are available:\n    Test.Method1\n')
+        );
+      }
+      if (options?.listeners?.stderr) {
+        options.listeners.stderr(Buffer.from('Warning: deprecated API'));
+      }
+      return 1;
+    });
+
+    const result = await discoverTests('test.csproj', 'Release', false, '');
+
+    expect(result.tests).toEqual(['Test.Method1']);
+    expect(result.totalCount).toBe(1);
+    expect(mockWarning).toHaveBeenCalledWith(
+      expect.stringMatching(/non-zero exit code 1.*Found 1 tests.*deprecated API/)
+    );
+  });
+
+  it('returns tests without warning when exit code is zero', async () => {
+    mockExec.mockImplementation(async (_cmd, _args, options) => {
+      if (options?.listeners?.stdout) {
+        options.listeners.stdout(
+          Buffer.from('The following Tests are available:\n    Test.Method1\n    Test.Method2\n')
+        );
+      }
+      return 0;
+    });
+
+    const result = await discoverTests('test.csproj', 'Release', false, '');
+
+    expect(result.tests).toEqual(['Test.Method1', 'Test.Method2']);
+    expect(result.totalCount).toBe(2);
+    expect(mockWarning).not.toHaveBeenCalled();
+  });
+
+  it('returns empty result without error when no tests and exit code is zero', async () => {
+    mockExec.mockImplementation(async () => 0);
+
+    const result = await discoverTests('test.csproj', 'Release', false, '');
+
+    expect(result.tests).toEqual([]);
+    expect(result.totalCount).toBe(0);
+  });
+});
+
+const mockDiscoverExec = exec.exec as jest.MockedFunction<typeof exec.exec>;
+
+describe('discoverTests arguments and output', () => {
   beforeEach(() => {
     jest.clearAllMocks();
   });
 
   it('builds correct args for basic discovery', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(
           Buffer.from(`
@@ -105,7 +212,7 @@ The following Tests are available:
 
     const result = await discoverTests('MyProject.csproj', 'Release', false, '');
 
-    expect(mockExec).toHaveBeenCalledWith(
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
       'dotnet',
       ['test', 'MyProject.csproj', '--configuration', 'Release', '--list-tests'],
       expect.any(Object)
@@ -115,7 +222,7 @@ The following Tests are available:
   });
 
   it('includes --no-build flag when noBuild is true', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(Buffer.from(''));
       }
@@ -124,7 +231,7 @@ The following Tests are available:
 
     await discoverTests('MyProject.csproj', 'Debug', true, '');
 
-    expect(mockExec).toHaveBeenCalledWith(
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
       'dotnet',
       ['test', 'MyProject.csproj', '--configuration', 'Debug', '--list-tests', '--no-build'],
       expect.any(Object)
@@ -132,7 +239,7 @@ The following Tests are available:
   });
 
   it('includes --filter parameter when filter is provided', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(Buffer.from(''));
       }
@@ -141,7 +248,7 @@ The following Tests are available:
 
     await discoverTests('MyProject.csproj', 'Release', false, 'Category=Unit');
 
-    expect(mockExec).toHaveBeenCalledWith(
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
       'dotnet',
       [
         'test',
@@ -157,7 +264,7 @@ The following Tests are available:
   });
 
   it('combines --no-build and --filter when both are provided', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(Buffer.from(''));
       }
@@ -166,7 +273,7 @@ The following Tests are available:
 
     await discoverTests('MyProject.csproj', 'Release', true, 'Category=Integration');
 
-    expect(mockExec).toHaveBeenCalledWith(
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
       'dotnet',
       [
         'test',
@@ -183,7 +290,7 @@ The following Tests are available:
   });
 
   it('returns tests even when exit code is non-zero', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(
           Buffer.from(`
@@ -205,7 +312,7 @@ The following Tests are available:
   });
 
   it('handles stderr output', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(
           Buffer.from(`
@@ -226,7 +333,7 @@ The following Tests are available:
   });
 
   it('returns empty array when no tests found', async () => {
-    mockExec.mockImplementation(async (cmd, args, options) => {
+    mockDiscoverExec.mockImplementation(async (_cmd, _args, options) => {
       if (options?.listeners?.stdout) {
         options.listeners.stdout(Buffer.from('No tests found'));
       }
@@ -240,11 +347,11 @@ The following Tests are available:
   });
 
   it('uses ignoreReturnCode option', async () => {
-    mockExec.mockImplementation(async () => 0);
+    mockDiscoverExec.mockImplementation(async () => 0);
 
     await discoverTests('MyProject.csproj', 'Release', false, '');
 
-    expect(mockExec).toHaveBeenCalledWith(
+    expect(mockDiscoverExec).toHaveBeenCalledWith(
       'dotnet',
       expect.any(Array),
       expect.objectContaining({
