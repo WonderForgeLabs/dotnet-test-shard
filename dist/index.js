@@ -31866,6 +31866,18 @@ function escapeFilterValue(value) {
     return value.replace(/[()&|~!=\\]/g, '\\$&');
 }
 /**
+ * Escape special characters in a test name for use in VSTest filter expressions
+ *
+ * VSTest accepts a backslash only before these characters: \ ( ) & | = ! ~
+ * It rejects the whole filter on any other escape, so < and > stay as they are.
+ *
+ * @param value - The test name to escape
+ * @returns The escaped test name safe for use in filter expressions
+ */
+function escapeFilterValue(value) {
+    return value.replace(/[()&|~!=\\]/g, '\\$&');
+}
+/**
  * Calculate which tests belong to a specific shard using modulo distribution
  *
  * This provides deterministic, even distribution of tests across shards
